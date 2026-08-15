@@ -32,6 +32,8 @@ Yomichan Forvo Server supports a few configuration options, which you can edit b
 - `preferred_countries` A list of countries, usually title case. (Eg. "United States"). This will order the results on top based on this priority. `preferred_usernames` takes priority over `preferred_countries`. If empty, results will show based on the Forvo website order or according to `preferred_usernames`. Default empty.
 - `show_gender`         Show the gender symbols (♂, ♀,) beside the username based on their gender. Default `true`.
 - `show_country`        Show the country of the user beside their name. Default `false`.
+- `request_timeout_seconds` Maximum time for one request to Forvo. Default `3` seconds.
+- `lookup_timeout_seconds` Maximum time for the complete term/reading lookup. Default `5` seconds. If the limit is reached, the server returns an empty audio list so Yomitan can continue creating the card.
 
 ## Links
 
