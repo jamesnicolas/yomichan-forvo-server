@@ -5,6 +5,7 @@ import re
 import json
 import base64
 import threading
+import time
 
 from http import HTTPStatus
 from bs4 import BeautifulSoup
@@ -12,10 +13,6 @@ from urllib.parse import urlparse
 from urllib.parse import parse_qs
 from dataclasses import dataclass, field
 from typing import List
-
-from requests.adapters import HTTPAdapter
-from requests.packages.urllib3.util.retry import Retry
-
 
 # Config default values
 @dataclass
@@ -26,6 +23,8 @@ class ForvoConfig():
     preferred_countries: List[str] = field(default_factory=list)
     show_gender: bool = True
     show_country: bool = False
+    request_timeout_seconds: float = 3
+    lookup_timeout_seconds: float = 5
 
     def set(self, config):
         self.__init__(**config)
@@ -47,19 +46,13 @@ class Forvo():
 
     def _set_session(self):
         """
-        Sets the session with basic backoff retries.
-        Put in a separate function so we can try resetting the session if something goes wrong
+        Sets the HTTP session used for Forvo requests.
+
+        Requests are deliberately not retried here. A single Yomitan lookup can
+        query several Forvo pages, so retries can otherwise make a missing audio
+        result block card creation for minutes.
         """
-        retry_strategy = Retry(
-            total=3,
-            backoff_factor=1,
-            status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["HEAD", "GET", "OPTIONS"]
-        )
-        adapter = HTTPAdapter(max_retries=retry_strategy)
         self.session = requests.Session()
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
         # Use my personal user agent to try to avoid scraping detection
         self.session.headers.update(
             {
@@ -68,19 +61,26 @@ class Forvo():
             }
         )
 
-    def _get(self, path):
+    def _get(self, path, deadline=None):
         """
-        Makes a GET request assuming base url. Creates a new session if something goes wrong
+        Makes a GET request without exceeding the current lookup's deadline.
         """
+        timeout = self.config.request_timeout_seconds
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ""
+            timeout = min(timeout, remaining)
+
         url = self._SERVER_HOST + path
         try:
-            return self.session.get(url, timeout=10).text
+            response = self.session.get(url, timeout=timeout)
+            response.raise_for_status()
+            return response.text
+        except requests.RequestException:
+            return ""
 
-        except Exception:
-            self._set_session()
-            return self.session.get(url, timeout=10).text
-
-    def word(self, w):
+    def word(self, w, deadline=None):
         """
         Scrape forvo's word page for audio sources
         """
@@ -88,7 +88,7 @@ class Forvo():
         if len(w) == 0:
             return []
         path = f"/word/{w}/"
-        html = self._get(path)
+        html = self._get(path, deadline=deadline)
         soup = BeautifulSoup(html, features="html.parser")
 
         # Forvo's word page returns multiple result sets grouped by langauge like:
@@ -190,7 +190,7 @@ class Forvo():
             url = f"{cls._AUDIO_HTTP_HOST}/mp3/{file}"
         return url
 
-    def search(self, s):
+    def search(self, s, deadline=None):
         """
         Scrape Forvo's search page for audio sources. Note that the search page omits the username
         """
@@ -198,7 +198,7 @@ class Forvo():
         if len(s) == 0:
             return []
         path = f"/search/{s}/{self.config.language}/"
-        html = self._get(path)
+        html = self._get(path, deadline=deadline)
         soup = BeautifulSoup(html, features="html.parser")
 
         # Forvo's search page returns two result sets like:
@@ -211,6 +211,32 @@ class Forvo():
             url = self._extract_url(i)
             audio_sources.append({"name":"Forvo Search","url":url})
         return audio_sources
+
+    def lookup(self, term, reading):
+        """Find audio without letting a missing result block Yomitan indefinitely."""
+        deadline = time.monotonic() + self.config.lookup_timeout_seconds
+        attempts = (
+            ("word", self.word, term),
+            ("word", self.word, reading),
+            ("search", self.search, term),
+            ("search", self.search, reading),
+        )
+        seen = set()
+
+        for lookup_type, lookup, query in attempts:
+            query = query.strip()
+            key = (lookup_type, query)
+            if not query or key in seen:
+                continue
+            seen.add(key)
+
+            audio_sources = lookup(query, deadline=deadline)
+            if audio_sources:
+                return audio_sources
+            if time.monotonic() >= deadline:
+                break
+
+        return []
 
 
 class ForvoHandler(http.server.SimpleHTTPRequestHandler):
@@ -255,21 +281,7 @@ class ForvoHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(bytes(json.dumps(debug_resp), "utf8"))
             return
 
-        audio_sources = []
-
-        # Try looking for word sources for 'term' first
-        audio_sources = self.forvo.word(term)
-
-        # Try looking for word sources for 'reading'
-        if len(audio_sources) == 0:
-            audio_sources += self.forvo.word(reading)
-
-        # Finally use forvo search to look for similar words
-        if len(audio_sources) == 0:
-            audio_sources += self.forvo.search(term)
-
-        if len(audio_sources) == 0:
-            audio_sources += self.forvo.search(reading)
+        audio_sources = self.forvo.lookup(term, reading)
 
         # Build JSON that yomichan requires
         # Ref: https://github.com/FooSoft/yomichan/blob/master/ext/data/schemas/custom-audio-list-schema.json

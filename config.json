@@ -4,5 +4,7 @@
     "preferred_usernames": [],
     "preferred_countries": [],
     "show_gender":true,
-    "show_country":false
+    "show_country":false,
+    "request_timeout_seconds":3,
+    "lookup_timeout_seconds":5
 }
